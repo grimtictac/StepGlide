@@ -3,16 +3,17 @@ Main window — QMainWindow shell with layout, splitters, and panel wiring.
 """
 
 import os
+import shutil
 import time
 from datetime import datetime, timedelta
 
 import vlc
 
 import qtawesome as qta
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+    QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
     QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton,
     QSplitter, QStatusBar, QVBoxLayout, QWidget,
 )
@@ -107,6 +108,30 @@ class _MissingFileScanWorker(QThread):
                 self.missing_found.emit(rel_path, abs_path)
             self.progress.emit(i + 1, total)
         self.finished_ok.emit(total, missing)
+
+
+class _LibraryWalkWorker(QThread):
+    """Background worker that walks the library root for audio files
+    whose stored path isn't in the DB yet."""
+
+    found = Signal(list)                 # list of new absolute paths
+
+    def __init__(self, root, known, exts, rel_fn, parent=None):
+        super().__init__(parent)
+        self._root = root
+        self._known = known              # snapshot set of stored paths
+        self._exts = exts
+        self._rel_fn = rel_fn
+
+    def run(self):
+        new = []
+        for dirpath, _, filenames in os.walk(self._root):
+            for name in filenames:
+                if name.lower().endswith(self._exts):
+                    ap = os.path.join(dirpath, name)
+                    if self._rel_fn(ap) not in self._known:
+                        new.append(ap)
+        self.found.emit(new)
 
 
 class MainWindow(QMainWindow):
@@ -559,6 +584,14 @@ class MainWindow(QMainWindow):
         add_folder_action.triggered.connect(self._add_folder)
         file_menu.addAction(add_folder_action)
 
+        rescan_action = QAction('&Rescan Library', self)
+        rescan_action.triggered.connect(self._rescan_library)
+        file_menu.addAction(rescan_action)
+
+        open_lib_action = QAction('Open &Library Folder', self)
+        open_lib_action.triggered.connect(self._open_library_folder)
+        file_menu.addAction(open_lib_action)
+
         file_menu.addSeparator()
         settings_action = QAction('&Settings...', self)
         settings_action.setShortcut('Ctrl+,')
@@ -1008,10 +1041,20 @@ class MainWindow(QMainWindow):
     # ── Add files / folders ──────────────────────────────
 
     def _rel_path(self, abs_path):
-        """Convert an absolute path to relative (using library_root)."""
-        if not self.config.library_root:
+        """Path as stored in the DB: relative to library_root when the file
+        is inside it, otherwise the absolute path (also avoids the
+        cross-drive ValueError from os.path.relpath on Windows)."""
+        root = self.config.library_root
+        if not root:
             return abs_path
-        return os.path.relpath(abs_path, self.config.library_root)
+        try:
+            ap = os.path.normcase(os.path.abspath(abs_path))
+            rp = os.path.normcase(os.path.abspath(root))
+            if os.path.commonpath([ap, rp]) == rp:
+                return os.path.relpath(abs_path, root)
+        except ValueError:
+            pass
+        return abs_path
 
     def _abs_path(self, rel_path):
         """Convert a relative path back to absolute."""
@@ -1066,9 +1109,83 @@ class MainWindow(QMainWindow):
         entry['first_played'] = stats[1]
         entry['last_played'] = stats[2]
         entry['file_created'] = stats[3]
+        entry['added_at'] = getattr(self.db, '_last_added_at', None)
         if stats[4] is not None:
             entry['length'] = stats[4]
         return True
+
+    def _rescan_library(self):
+        """File > Rescan Library: add files under library_root not yet in DB."""
+        root = self.config.library_root
+        if not root or not os.path.isdir(root):
+            QMessageBox.information(
+                self, 'Library folder not set',
+                'Set a valid library folder in Settings first.')
+            return
+        if getattr(self, '_rescan_worker', None) is not None:
+            return
+        self._lbl_now_playing.setText('Rescanning library\u2026')
+        worker = _LibraryWalkWorker(root, set(self._path_set),
+                                    self._AUDIO_EXTS, self._rel_path, self)
+        self._rescan_worker = worker
+        worker.found.connect(self._on_rescan_found)
+        worker.start()
+
+    def _on_rescan_found(self, paths):
+        self._rescan_worker = None
+        if not paths:
+            self._debug_log('INFO', 'Rescan: no new files found')
+            self._lbl_now_playing.setText('Rescan complete: no new files')
+            return
+        self._debug_log('INFO', f'Rescan: found {len(paths)} new file(s) on disk')
+        new_entries = self._add_paths_with_progress(paths, 'Rescan')
+        self._refresh_after_add(new_entries)
+        self._lbl_now_playing.setText(
+            f'Rescan complete: {len(new_entries)} new tracks')
+
+    def _add_paths_with_progress(self, paths, source='Add'):
+        """Add many files, showing a status-bar progress bar and logging
+        each file added. Returns the list of new playlist entries."""
+        from PySide6.QtWidgets import QApplication
+        total = len(paths)
+        progress = QProgressBar()
+        progress.setRange(0, total)
+        progress.setFixedWidth(200)
+        self._status_bar.addWidget(progress)
+        new_entries = []
+        for i, path in enumerate(paths, 1):
+            if self._add_path(path):
+                new_entries.append(self.playlist[-1])
+                self._debug_log('INFO', f'{source}: added {self._rel_path(path)}')
+            progress.setValue(i)
+            if i % 25 == 0 or i == total:
+                QApplication.processEvents()
+        self._status_bar.removeWidget(progress)
+        progress.deleteLater()
+        self._debug_log('INFO', f'{source}: {len(new_entries)} new track(s) added')
+        return new_entries
+
+    def _refresh_after_add(self, new_entries):
+        """Refresh genre sidebar + table after adding tracks, and bring the
+        first new track into view (new tracks sit at the end of an unsorted
+        list, so they'd otherwise look like they hadn't appeared)."""
+        if not new_entries:
+            return
+        self._sidebar.set_genre_data(
+            self.genres, self._genre_counts(), self.config.hidden_genres)
+        self._apply_filters()
+        self._track_table.jump_to_playlist_index(
+            new_entries[0]['_playlist_idx'])
+
+    def _open_library_folder(self):
+        """File > Open Library Folder: reveal library_root in file manager."""
+        root = self.config.library_root
+        if not root or not os.path.isdir(root):
+            QMessageBox.information(
+                self, 'Library folder not set',
+                'Set a valid library folder in Settings first.')
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(root))
 
     def _add_files(self):
         """File > Add Files... dialog."""
@@ -1077,10 +1194,9 @@ class MainWindow(QMainWindow):
             'Audio Files (*.mp3 *.wav *.ogg *.flac);;All Files (*)')
         if not files:
             return
-        for f in files:
-            self._add_path(f)
-        self._apply_filters()
-        self._lbl_now_playing.setText(f'{len(files)} file(s) added')
+        new_entries = self._add_paths_with_progress(list(files), 'Add Files')
+        self._refresh_after_add(new_entries)
+        self._lbl_now_playing.setText(f'{len(new_entries)} file(s) added')
 
     @perf.track
     def _add_folder(self):
@@ -1104,26 +1220,9 @@ class MainWindow(QMainWindow):
             self._lbl_now_playing.setText('Not Playing')
             return
 
-        # Show progress in the status bar
-        progress = QProgressBar()
-        progress.setRange(0, total)
-        progress.setFixedWidth(200)
-        self._status_bar.addWidget(progress)
-
-        added = 0
-        from PySide6.QtWidgets import QApplication
-        for i, path in enumerate(audio_files, 1):
-            if self._add_path(path):
-                added += 1
-            progress.setValue(i)
-            if i % 25 == 0 or i == total:
-                QApplication.processEvents()
-
-        self._status_bar.removeWidget(progress)
-        progress.deleteLater()
-
-        self._apply_filters()
-        self._lbl_now_playing.setText(f'Added {added} tracks')
+        new_entries = self._add_paths_with_progress(audio_files, 'Add Folder')
+        self._refresh_after_add(new_entries)
+        self._lbl_now_playing.setText(f'Added {len(new_entries)} tracks')
 
     # ── Connect transport bar signals ───────────────────
 
@@ -3074,30 +3173,113 @@ class MainWindow(QMainWindow):
         else:
             super().dragEnterEvent(event)
 
+    def _is_inside_library(self, path):
+        root = self.config.library_root
+        if not root:
+            return True
+        try:
+            ap = os.path.normcase(os.path.abspath(path))
+            rp = os.path.normcase(os.path.abspath(root))
+            return os.path.commonpath([ap, rp]) == rp
+        except ValueError:
+            return False
+
+    def _ask_drop_mode(self, count):
+        """Ask how to handle dropped files outside the library.
+        Returns 'copy', 'move', 'link' or None (cancel)."""
+        remembered = getattr(self, '_drop_mode', None)
+        if remembered:
+            return remembered
+        box = QMessageBox(self)
+        box.setWindowTitle('Add to library')
+        box.setText(f'{count} file(s) are outside the library folder.')
+        box.setInformativeText(
+            'Copy or move them into the library (under "Incoming"), '
+            'or add them where they are.\n'
+            'Move removes the originals.')
+        b_copy = box.addButton('Copy into library', QMessageBox.AcceptRole)
+        b_move = box.addButton('Move into library', QMessageBox.DestructiveRole)
+        b_link = box.addButton('Add in place', QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        cb = QCheckBox('Remember my choice this session')
+        box.setCheckBox(cb)
+        box.exec()
+        clicked = box.clickedButton()
+        mode = {b_copy: 'copy', b_move: 'move', b_link: 'link'}.get(clicked)
+        if mode and cb.isChecked():
+            self._drop_mode = mode
+        return mode
+
+    @staticmethod
+    def _unique_dest(dest):
+        if not os.path.exists(dest):
+            return dest
+        base, ext = os.path.splitext(dest)
+        n = 1
+        while os.path.exists(f'{base} ({n}){ext}'):
+            n += 1
+        return f'{base} ({n}){ext}'
+
     @perf.track
     def dropEvent(self, event):
         """Handle files/folders dropped from a file manager."""
         urls = event.mimeData().urls()
+        event.acceptProposedAction()
         if not urls:
             return
-        added = 0
+        # (source_abs_path, relative subpath under Incoming/)
+        items = []
         for url in urls:
             path = url.toLocalFile()
             if not path:
                 continue
             if os.path.isdir(path):
+                top = os.path.basename(os.path.normpath(path))
                 for root_dir, _, filenames in os.walk(path):
                     for name in filenames:
                         if name.lower().endswith(self._AUDIO_EXTS):
-                            if self._add_path(os.path.join(root_dir, name)):
-                                added += 1
+                            full = os.path.join(root_dir, name)
+                            items.append(
+                                (full, os.path.join(
+                                    top, os.path.relpath(full, path))))
             elif os.path.isfile(path) and path.lower().endswith(self._AUDIO_EXTS):
-                if self._add_path(path):
-                    added += 1
-        if added:
-            self._apply_filters()
-            self._lbl_now_playing.setText(f'Dropped {added} track(s)')
-        event.acceptProposedAction()
+                items.append((path, os.path.basename(path)))
+        if not items:
+            return
+
+        lib = self.config.library_root
+        outside = [it for it in items if not self._is_inside_library(it[0])]
+        mode = 'link'
+        if lib and os.path.isdir(lib) and outside:
+            mode = self._ask_drop_mode(len(outside))
+            if mode is None:
+                return
+
+        to_add = []
+        failed = 0
+        for src, sub in items:
+            if mode == 'link' or self._is_inside_library(src):
+                to_add.append(src)
+                continue
+            dest = self._unique_dest(os.path.join(lib, 'Incoming', sub))
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if mode == 'copy':
+                    shutil.copy2(src, dest)
+                else:
+                    shutil.move(src, dest)
+                to_add.append(dest)
+            except OSError as e:
+                failed += 1
+                self._debug_log('ERROR', f'Drop {mode} failed for {src}: {e}')
+
+        new_entries = (self._add_paths_with_progress(to_add, f'Drop ({mode})')
+                       if to_add else [])
+        self._refresh_after_add(new_entries)
+        msg = f'Dropped {len(new_entries)} track(s)'
+        if failed:
+            msg += f' ({failed} failed, see debug log)'
+        self._lbl_now_playing.setText(msg)
 
     # ── Cleanup ──────────────────────────────────────────
 

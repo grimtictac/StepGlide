@@ -2,6 +2,7 @@
 Formatting utilities — timestamps, durations.
 Pure Python, no UI dependencies.
 """
+import os
 
 import functools
 import time
@@ -122,5 +123,17 @@ def build_track_tooltip(entry):
     lines.append(f'Last played: {last_played}')
     if comment:
         lines.append(f'Comment: {comment}')
-    lines.append(f'<span style="color:#888;">{path}</span>')
+    if os.path.isabs(path):
+        kind = 'External (absolute)'
+    elif path.startswith('..'):
+        kind = 'Outside library (relative)'
+    else:
+        kind = 'Library (relative)'
+    added = format_ts(entry.get('added_at'), relative=False)
+    if entry.get('added_at'):
+        lines.append(f'Added: {added}')
+    lines.append(f'<span style="color:#888;">{kind} · {path}</span>')
+    abs_path = entry.get('_abs_path')
+    if abs_path and abs_path != path:
+        lines.append(f'<span style="color:#888;">Full path: {abs_path}</span>')
     return '<br>'.join(lines)

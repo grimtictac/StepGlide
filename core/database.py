@@ -133,6 +133,9 @@ class Database:
             # turned init_schema into a per-launch O(library) mutagen
             # walk.  See run_deferred_backfills().
             ('backfill_done', "ALTER TABLE tracks ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0"),
+            # When the track was added to the library (UTC ISO).  NULL for
+            # rows that predate this column — the true date is unknown.
+            ('added_at', "ALTER TABLE tracks ADD COLUMN added_at TEXT"),
         ]:
             if col not in columns:
                 con.execute(sql)
@@ -398,7 +401,7 @@ class Database:
         cur = con.cursor()
         cur.execute(
             "SELECT id, file_path, title, play_count, first_played, last_played, "
-            "file_created, genre, comment, length, artist, album, hidden FROM tracks ORDER BY title"
+            "file_created, genre, comment, length, artist, album, hidden, added_at FROM tracks ORDER BY title"
         )
         rows = cur.fetchall()
 
@@ -430,7 +433,7 @@ class Database:
         seen = set()
         total = len(rows)
         for idx, (track_id, path, db_title, play_count, first_played, last_played,
-             file_created, genre, comment, length, artist, album, hidden) in enumerate(rows):
+             file_created, genre, comment, length, artist, album, hidden, added_at) in enumerate(rows):
             if path in seen:
                 continue
             seen.add(path)
@@ -458,6 +461,7 @@ class Database:
                 'first_played': first_played,
                 'last_played': last_played,
                 'file_created': file_created,
+                'added_at': added_at,
                 'length': length,
                 'tags': tags_by_path.get(path, []),
                 'rating': vdata['rating'],
@@ -494,6 +498,7 @@ class Database:
                      length=None, artist='', album='', abs_path_fn=None):
         """Ensure a track exists in the DB. Returns (play_count, first_played, last_played, file_created, length)."""
         abs_fn = abs_path_fn or self._abs_path
+        self._last_added_at = None
         con = self.connect()
         cur = con.cursor()
         cur.execute("SELECT play_count, first_played, last_played, file_created, length "
@@ -505,12 +510,14 @@ class Database:
                     os.path.getctime(abs_fn(path)), tz=timezone.utc).isoformat()
             except OSError:
                 file_created = None
+            added_at = datetime.now(timezone.utc).isoformat()
             cur.execute(
-                "INSERT INTO tracks (file_path, title, file_created, genre, comment, length, artist, album) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (path, title, file_created, genre, comment, length, artist, album))
+                "INSERT INTO tracks (file_path, title, file_created, genre, comment, length, artist, album, added_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (path, title, file_created, genre, comment, length, artist, album, added_at))
             con.commit()
             con.close()
+            self._last_added_at = added_at
             return (0, None, None, file_created, length)
         if row[4] is None and length is not None:
             cur.execute("UPDATE tracks SET length = ? WHERE file_path = ?", (length, path))
