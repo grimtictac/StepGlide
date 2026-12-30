@@ -67,6 +67,7 @@ class SearchFilterBar(QWidget):
     first_played_changed = Signal(str)    # 'All', 'Today', 'This Week', 'This Month'
     last_played_changed = Signal(str)
     file_created_changed = Signal(str)
+    date_added_changed = Signal(str)
     length_changed = Signal(str, object, object)  # label, lo, hi
     filters_reset = Signal()
 
@@ -136,6 +137,11 @@ class SearchFilterBar(QWidget):
         self._file_created_cb.currentIndexChanged.connect(self._on_filter_state_changed)
         self._file_created_cb.currentTextChanged.connect(
             lambda v: self.file_created_changed.emit(v))
+
+        self._date_added_cb = self._add_combo(layout, 'Date Added', date_opts)
+        self._date_added_cb.currentIndexChanged.connect(self._on_filter_state_changed)
+        self._date_added_cb.currentTextChanged.connect(
+            lambda v: self.date_added_changed.emit(v))
 
         # Length filter
         self._length_cb = self._add_combo(layout, 'Length', ['All'])
@@ -231,6 +237,7 @@ class SearchFilterBar(QWidget):
         self._first_played_cb.setCurrentIndex(0)
         self._last_played_cb.setCurrentIndex(0)
         self._file_created_cb.setCurrentIndex(0)
+        self._date_added_cb.setCurrentIndex(0)
         self._length_cb.setCurrentIndex(0)
         self._on_filter_state_changed()
         self.filters_reset.emit()

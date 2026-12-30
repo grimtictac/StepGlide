@@ -24,7 +24,7 @@ ALL_COLUMNS = (
     'Title', 'Artist', 'Album', 'Genre', 'Length', 'Score', 'Rating',
     'Comment', 'Tags', 'Likes', 'Dislikes',
     'Plays', 'First Played', 'Last Played', 'File Created',
-    'Path', 'Relative Path',
+    'Path', 'Relative Path', 'Date Added',
 )
 
 # Default visible columns (matches the standard layout)
@@ -76,6 +76,9 @@ def _col_value(entry, col_idx):
         return entry.get('_abs_path', entry.get('path', ''))
     elif col_idx == 16: # Relative Path
         return entry.get('path', '')
+    elif col_idx == 17: # Date Added
+        a = entry.get('added_at')
+        return format_ts(a, relative=False) if a else '—'
     return ''
 
 
@@ -110,6 +113,8 @@ def _sort_value(entry, col_idx):
         return entry.get(keys[col_idx]) or ''
     elif col_idx in (15, 16):
         return (entry.get('path') or '').lower()
+    elif col_idx == 17:
+        return entry.get('added_at') or ''
     return ''
 
 
@@ -341,6 +346,7 @@ class TrackTableView(QTableView):
             14: 90,   # File Created
             15: 250,  # Path
             16: 200,  # Relative Path
+            17: 110,  # Date Added
         }
 
         # Minimum column widths for default columns (pixels)
