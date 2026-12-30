@@ -432,6 +432,7 @@ class MainWindow(QMainWindow):
             'first_played': 'All',
             'last_played': 'All',
             'file_created': 'All',
+            'date_added': 'All',
             'length_label': 'All',
             'length_range': (None, None),
             'playlist_paths': None, # set of paths or None
@@ -904,7 +905,8 @@ class MainWindow(QMainWindow):
         # Pre-compute date boundaries once (not per-row)
         need_dates = (fs['first_played'] != 'All'
                       or fs['last_played'] != 'All'
-                      or fs['file_created'] != 'All')
+                      or fs['file_created'] != 'All'
+                      or fs['date_added'] != 'All')
         if need_dates:
             today = datetime.now().date()
             week_ago = today - timedelta(days=7)
@@ -923,6 +925,7 @@ class MainWindow(QMainWindow):
         fp_filter = fs['first_played']
         lp_filter = fs['last_played']
         fc_filter = fs['file_created']
+        da_filter = fs['date_added']
 
         for entry in self.playlist:
             # Hidden track filter
@@ -968,6 +971,7 @@ class MainWindow(QMainWindow):
                     ('first_played', fp_filter),
                     ('last_played', lp_filter),
                     ('file_created', fc_filter),
+                    ('added_at', da_filter),
                 ]:
                     if filter_val == 'All':
                         continue
@@ -1250,6 +1254,8 @@ class MainWindow(QMainWindow):
             lambda v: self._on_date_filter('last_played', v))
         sb.file_created_changed.connect(
             lambda v: self._on_date_filter('file_created', v))
+        sb.date_added_changed.connect(
+            lambda v: self._on_date_filter('date_added', v))
         sb.length_changed.connect(self._on_length_filter)
         sb.filters_reset.connect(self._on_filters_reset)
 
@@ -1305,6 +1311,7 @@ class MainWindow(QMainWindow):
             'first_played': 'All',
             'last_played': 'All',
             'file_created': 'All',
+            'date_added': 'All',
             'length_label': 'All',
             'length_range': (None, None),
             'playlist_paths': None,
